@@ -1,0 +1,8 @@
+streamlit
+pandas
+plotly
+pydantic
+pymupdf
+python-docx
+tiktoken
+ollama
