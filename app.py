@@ -1,430 +1,622 @@
-from __future__ import annotations
 
-import json
+import os
 import tempfile
-from pathlib import Path
-from typing import Any
 
+import streamlit as st
 import pandas as pd
 import plotly.graph_objects as go
-import streamlit as st
 
-# Contrats d'integration convenus avec les membres A et B :
-# A : document_pipeline.py -> extract_and_chunk(file_path) -> list[str]
-# B : risk_engine.py       -> extract_risks(chunks, criteria) -> RiskList
-# B : schemas.py           -> Risk, RiskList
 from document_pipeline import extract_and_chunk
-from risk_engine import extract_risks
-from schemas import Risk, RiskList
+from extraction_engine import (
+    extract_risks,
+    deduplicate_risks,
+    check_hallucination,
+)
 
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
 
 st.set_page_config(
-    page_title="RiskBot | Risk Intelligence",
+    page_title="RiskBot | Risk Management Assistant",
     page_icon="🛡️",
     layout="wide",
     initial_sidebar_state="expanded",
 )
 
-# ------------------------------ STYLE ---------------------------------
+
+# ============================================================
+# STYLE
+# ============================================================
+
 st.markdown(
     """
     <style>
-    @import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@500;600;700;800&display=swap');
+        .main {
+            background-color: #f7f9fc;
+        }
 
-    html, body, [class*="css"] { font-family: 'DM Sans', sans-serif; }
-    .stApp { background: #f4f7fb; }
-    [data-testid="stHeader"] { background: rgba(244,247,251,.92); }
-    [data-testid="stSidebar"] { background: #101d35; }
-    [data-testid="stSidebar"] * { color: #e8eef8 !important; }
-    .block-container { padding-top: 1.7rem; padding-bottom: 3rem; max-width: 1500px; }
-    .hero {
-        background: linear-gradient(115deg, #10213e 0%, #173b68 58%, #176b83 100%);
-        padding: 1.7rem 2rem; border-radius: 18px; color: white;
-        margin-bottom: 1.35rem; box-shadow: 0 10px 28px rgba(16,33,62,.12);
-    }
-    .hero h1 { font-family: 'Manrope', sans-serif; font-size: 2rem; margin: 0; color: white; }
-    .hero p { color: #d6e4f5; margin: .35rem 0 0 0; font-size: .96rem; }
-    .eyebrow { text-transform: uppercase; letter-spacing: .13em; font-size: .72rem;
-               color: #9fc7e8; font-weight: 700; margin-bottom: .45rem; }
-    .section-title { font-family: 'Manrope', sans-serif; color: #14243d;
-                     font-size: 1.18rem; font-weight: 800; margin: .4rem 0 .8rem; }
-    .muted { color: #63738a; font-size: .88rem; }
-    div[data-testid="stMetric"] {
-        background: white; border: 1px solid #e4eaf2; padding: 1rem 1.1rem;
-        border-radius: 14px; box-shadow: 0 3px 12px rgba(20,36,61,.035);
-    }
-    div[data-testid="stMetricLabel"] { color: #64748b; }
-    div[data-testid="stMetricValue"] { color: #14243d; }
-    div[data-testid="stFileUploader"] {
-        background: white; border: 1px dashed #9aacc2; border-radius: 14px; padding: .7rem;
-    }
-    .stButton > button[kind="primary"] {
-        background: #176b83; border: 0; border-radius: 10px; font-weight: 700;
-        padding: .62rem 1.2rem;
-    }
-    .stButton > button[kind="primary"]:hover { background: #12566b; }
+        .block-container {
+            padding-top: 2rem;
+            padding-bottom: 2rem;
+        }
+
+        .risk-card {
+            background-color: white;
+            padding: 18px;
+            border-radius: 12px;
+            border: 1px solid #e5e7eb;
+            margin-bottom: 12px;
+        }
+
+        .metric-label {
+            font-size: 14px;
+            color: #6b7280;
+        }
+
+        .metric-value {
+            font-size: 30px;
+            font-weight: bold;
+        }
+
+        div[data-testid="stMetric"] {
+            background-color: white;
+            border: 1px solid #e5e7eb;
+            padding: 16px;
+            border-radius: 10px;
+        }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
 
-# ------------------------- DATA ADAPTERS --------------------------------
-def to_plain_data(value: Any) -> Any:
-    """Convertit les objets Pydantic ou structures Python en donnees simples."""
-    if hasattr(value, "model_dump"):
-        return value.model_dump(mode="json")
-    if hasattr(value, "dict") and callable(value.dict):
-        return value.dict()
-    if isinstance(value, list):
-        return [to_plain_data(item) for item in value]
-    if isinstance(value, tuple):
-        return [to_plain_data(item) for item in value]
-    if isinstance(value, dict):
-        return {key: to_plain_data(val) for key, val in value.items()}
-    return value
+# ============================================================
+# CONSTANTS
+# ============================================================
+
+LEVELS = {
+    "Low": 1,
+    "Medium": 2,
+    "High": 3,
+}
+
+LEVEL_COLORS = {
+    "Low": "#16a34a",
+    "Medium": "#eab308",
+    "High": "#dc2626",
+}
 
 
-def extract_risk_rows(result: Any) -> list[dict]:
-    """Accepte RiskList contenant 'risks', une liste ou un objet Pydantic."""
-    plain = to_plain_data(result)
+# ============================================================
+# HELPER FUNCTIONS
+# ============================================================
 
-    if isinstance(plain, list):
-        rows = plain
-    elif isinstance(plain, dict):
-        rows = None
-        for key in ("risks", "items", "results", "data"):
-            if isinstance(plain.get(key), list):
-                rows = plain[key]
-                break
-        if rows is None:
-            # Un objet unique n'est pas traite comme une liste de risques.
-            raise ValueError(
-                "RiskList doit contenir une liste sous le champ 'risks' "
-                "(ou 'items', 'results', 'data'). Verifiez schemas.py avec le membre B."
-            )
-    else:
-        raise TypeError("Le moteur B doit retourner un RiskList ou une liste de risques.")
-
-    normalized = []
-    for index, row in enumerate(rows, start=1):
-        if hasattr(row, "model_dump"):
-            row = row.model_dump(mode="json")
-        if not isinstance(row, dict):
-            raise TypeError(f"Le risque n°{index} n'est pas un objet/dictionnaire.")
-        normalized.append(row)
-    return normalized
-
-
-def get_value(row: dict, *names: str, default="—"):
-    for name in names:
-        if name in row and row[name] is not None:
-            value = row[name]
-            if isinstance(value, (dict, list)):
-                return json.dumps(value, ensure_ascii=False)
-            return value
-    return default
-
-
-def category_to_number(value: Any) -> float | None:
-    """Convertit les niveaux usuels en coordonnees; conserve les valeurs numeriques."""
-    if value is None:
-        return None
-    if isinstance(value, (int, float)):
-        return float(value)
-    text = str(value).strip().lower()
-    aliases = {
-        "very low": 1, "très faible": 1, "tres faible": 1, "low": 1,
-        "faible": 1, "rare": 1,
-        "medium": 2, "moderate": 2, "moyen": 2, "moyenne": 2,
-        "modéré": 2, "modere": 2, "possible": 2,
-        "high": 3, "élevé": 3, "eleve": 3, "élevée": 3,
-        "elevee": 3, "probable": 3,
-        "very high": 4, "critique": 4, "très élevé": 4, "tres eleve": 4,
-        "almost certain": 4, "quasi certain": 4,
-    }
-    if text in aliases:
-        return float(aliases[text])
-    try:
-        return float(text.replace(",", "."))
-    except ValueError:
-        return None
-
-
-def score_value(value: Any) -> int:
-    text = str(value).strip().lower()
-    return {"high": 3, "élevé": 3, "eleve": 3,
-            "medium": 2, "moyen": 2, "moderate": 2,
-            "low": 1, "faible": 1}.get(text, 0)
-
-
-def build_dataframe(rows: list[dict]) -> pd.DataFrame:
-    records = []
-    for row in rows:
-        records.append({
-            "Description": get_value(row, "description"),
-            "Probabilité": get_value(row, "likelihood", "probability"),
-            "Impact": get_value(row, "impact"),
-            "Niveau": get_value(row, "severity", "risk_level", "level", "score"),
-            "Preuve documentaire": get_value(row, "evidence"),
-            "Critère correspondant": get_value(row, "criteria_matched", "matched_criteria"),
-        })
-    df = pd.DataFrame(records)
-    if not df.empty:
-        df["_ordre"] = df["Niveau"].map(score_value)
-        df = df.sort_values("_ordre", ascending=False, kind="stable").drop(columns="_ordre")
-    return df
-
-
-def build_risk_matrix(rows: list[dict]) -> go.Figure | None:
-    points = []
-    for row in rows:
-        likelihood = get_value(row, "likelihood", "probability", default=None)
-        impact = get_value(row, "impact", default=None)
-        x, y = category_to_number(likelihood), category_to_number(impact)
-        if x is None or y is None:
-            continue
-        points.append({
-            "x": x,
-            "y": y,
-            "description": str(get_value(row, "description")),
-            "likelihood": str(likelihood),
-            "impact": str(impact),
-            "evidence": str(get_value(row, "evidence")),
-        })
-
-    if not points:
-        return None
-
-    fig = go.Figure()
-    # Zones de fond indicatives de la matrice; les points sont uniquement les risques
-    # effectivement retournes par le moteur d'analyse.
-    fig.add_shape(type="rect", x0=.5, y0=.5, x1=2.5, y1=2.5,
-                  fillcolor="rgba(34,197,94,.10)", line_width=0, layer="below")
-    fig.add_shape(type="rect", x0=2.5, y0=.5, x1=4.5, y1=2.5,
-                  fillcolor="rgba(234,179,8,.10)", line_width=0, layer="below")
-    fig.add_shape(type="rect", x0=.5, y0=2.5, x1=2.5, y1=4.5,
-                  fillcolor="rgba(234,179,8,.10)", line_width=0, layer="below")
-    fig.add_shape(type="rect", x0=2.5, y0=2.5, x1=4.5, y1=4.5,
-                  fillcolor="rgba(239,68,68,.10)", line_width=0, layer="below")
-    fig.add_trace(go.Scatter(
-        x=[p["x"] for p in points],
-        y=[p["y"] for p in points],
-        mode="markers",
-        text=[p["description"] for p in points],
-        customdata=[[p["likelihood"], p["impact"], p["evidence"]] for p in points],
-        marker=dict(size=15, color="#176b83", line=dict(width=2, color="white"), opacity=.92),
-        hovertemplate=(
-            "<b>%{text}</b><br>Probabilité : %{customdata[0]}"
-            "<br>Impact : %{customdata[1]}<br>Preuve : %{customdata[2]}<extra></extra>"
-        ),
-    ))
-    fig.update_layout(
-        height=440, margin=dict(l=20, r=20, t=25, b=20),
-        paper_bgcolor="white", plot_bgcolor="white",
-        xaxis=dict(title="Probabilité", tickmode="array", tickvals=[1,2,3,4],
-                   ticktext=["Faible", "Moyenne", "Élevée", "Très élevée"],
-                   range=[.5,4.5], gridcolor="#e7edf4", zeroline=False),
-        yaxis=dict(title="Impact", tickmode="array", tickvals=[1,2,3,4],
-                   ticktext=["Faible", "Moyen", "Élevé", "Très élevé"],
-                   range=[.5,4.5], gridcolor="#e7edf4", zeroline=False),
-        showlegend=False,
-    )
-    return fig
-
-
-# ------------------------------ SIDEBAR --------------------------------
-with st.sidebar:
-    st.markdown("## 🛡️ RiskBot")
-    st.caption("Risk Intelligence Platform")
-    st.divider()
-    st.markdown("**Analyse documentaire**")
-    st.markdown(
-        "Importez un document, définissez votre critère et lancez "
-        "l'analyse des risques."
-    )
-    st.divider()
-    st.caption("Pipeline : extraction → analyse IA → visualisation")
-    st.caption("Les résultats affichés proviennent du document analysé.")
-
-
-# -------------------------------- HEADER -------------------------------
-st.markdown(
+def get_risk_severity(risk):
     """
-    <div class="hero">
-      <div class="eyebrow">Risk intelligence platform</div>
-      <h1>Analyse intelligente des risques</h1>
-      <p>Transformez vos documents en une analyse structurée, vérifiable et exploitable.</p>
-    </div>
-    """,
-    unsafe_allow_html=True,
+    Détermine le niveau global du risque à partir
+    de la probabilité et de l'impact.
+
+    Règle : le niveau le plus élevé des deux est retenu.
+    """
+
+    likelihood = LEVELS.get(risk.get("likelihood"), 0)
+    impact = LEVELS.get(risk.get("impact"), 0)
+
+    return max(likelihood, impact)
+
+
+def get_severity_label(risk):
+    """
+    Retourne High, Medium ou Low.
+    """
+
+    severity = get_risk_severity(risk)
+
+    for label, value in LEVELS.items():
+        if value == severity:
+            return label
+
+    return "Unknown"
+
+
+def convert_risks_to_dataframe(risk_list):
+    """
+    Convertit les objets Pydantic Risk en DataFrame Pandas.
+    """
+
+    rows = []
+
+    for risk in risk_list.risks:
+        if hasattr(risk, "model_dump"):
+            row = risk.model_dump()
+        else:
+            row = risk.dict()
+
+        row["severity"] = get_severity_label(row)
+        rows.append(row)
+
+    columns = [
+        "description",
+        "likelihood",
+        "impact",
+        "severity",
+        "evidence",
+        "criteria_matched",
+    ]
+
+    return pd.DataFrame(rows, columns=columns)
+
+
+def display_risk_matrix(df):
+    """
+    Affiche une matrice de risques :
+    Probabilité x Impact.
+    """
+
+    levels = ["Low", "Medium", "High"]
+
+    matrix = []
+
+    for likelihood in levels:
+        row = []
+
+        for impact in levels:
+            count = len(
+                df[
+                    (df["likelihood"] == likelihood)
+                    & (df["impact"] == impact)
+                ]
+            )
+
+            row.append(count)
+
+        matrix.append(row)
+
+    fig = go.Figure(
+        data=go.Heatmap(
+            z=matrix,
+            x=levels,
+            y=levels,
+            colorscale=[
+                [0.0, "#dcfce7"],
+                [0.5, "#fef08a"],
+                [1.0, "#fecaca"],
+            ],
+            showscale=False,
+            text=matrix,
+            texttemplate="%{text}",
+            textfont={"size": 18},
+            hovertemplate=(
+                "Probabilité : %{y}<br>"
+                "Impact : %{x}<br>"
+                "Nombre de risques : %{z}"
+                "<extra></extra>"
+            ),
+        )
+    )
+
+    fig.update_layout(
+        title="Matrice de risques",
+        xaxis_title="Impact",
+        yaxis_title="Probabilité",
+        height=420,
+        template="plotly_white",
+        xaxis=dict(side="bottom"),
+        yaxis=dict(autorange="reversed"),
+        margin=dict(l=50, r=30, t=70, b=50),
+    )
+
+    st.plotly_chart(fig, use_container_width=True)
+
+
+def analyze_uploaded_document(uploaded_file, criteria):
+    """
+    Exécute le pipeline complet :
+    1. Sauvegarde temporaire du document.
+    2. Extraction et découpage en chunks.
+    3. Analyse par Ollama.
+    4. Déduplication des risques.
+    5. Vérification des preuves.
+    """
+
+    suffix = os.path.splitext(uploaded_file.name)[1].lower()
+
+    temp_path = None
+
+    try:
+        with tempfile.NamedTemporaryFile(
+            delete=False,
+            suffix=suffix,
+        ) as temp_file:
+
+            temp_file.write(uploaded_file.getvalue())
+            temp_path = temp_file.name
+
+        # Étape 1 : extraction et chunking
+        chunks = extract_and_chunk(temp_path)
+
+        if not chunks:
+            raise ValueError(
+                "Aucun texte exploitable n'a été extrait du document."
+            )
+
+        # Étape 2 : extraction des risques
+        risks = extract_risks(chunks, criteria)
+
+        # Étape 3 : suppression des doublons
+        risks = deduplicate_risks(risks)
+
+        # Étape 4 : vérification des preuves
+        full_text = " ".join(chunks)
+
+        risks = check_hallucination(
+            risks,
+            full_text,
+            exclude=False,
+        )
+
+        return risks, len(chunks)
+
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.remove(temp_path)
+
+
+# ============================================================
+# SIDEBAR
+# ============================================================
+
+with st.sidebar:
+
+    st.title("🛡️ RiskBot")
+
+    st.caption("Intelligent Risk Management Assistant")
+
+    st.divider()
+
+    st.subheader("À propos")
+
+    st.write(
+        """
+        RiskBot est un assistant intelligent permettant
+        d'identifier les risques présents dans des documents
+        d'entreprise à partir d'un critère d'analyse.
+        """
+    )
+
+    st.divider()
+
+    st.subheader("Technologies")
+
+    st.markdown(
+        """
+        - Python
+        - Streamlit
+        - Ollama
+        - Llama 3.2
+        - Pydantic
+        - Pandas
+        - Plotly
+        """
+    )
+
+    st.divider()
+
+    st.caption("RiskBot — Academic Project")
+
+
+# ============================================================
+# HEADER
+# ============================================================
+
+st.title("🛡️ Risk Management Dashboard")
+
+st.write(
+    "Analysez vos documents et identifiez automatiquement "
+    "les risques associés à vos critères."
 )
 
-# ---------------------------- INPUT PANEL ------------------------------
-st.markdown('<div class="section-title">Nouvelle analyse</div>', unsafe_allow_html=True)
-left, right = st.columns([1.15, 1], gap="large")
+st.divider()
 
-with left:
-    uploaded_file = st.file_uploader(
-        "Document à analyser",
-        type=["pdf", "docx"],
-        help="Formats acceptés : PDF et DOCX. Les PDF scannés sont traités par le module OCR du membre A.",
-    )
-    if uploaded_file:
-        st.success(f"Document prêt : {uploaded_file.name} ({uploaded_file.size / 1024:.1f} Ko)")
 
-with right:
-    criteria = st.text_area(
-        "Critère d'analyse",
-        placeholder="Ex. : Identifier les risques de sécurité informatique, opérationnels ou juridiques...",
-        height=112,
-        help="Décrivez précisément le type de risques que vous souhaitez rechercher.",
-    )
+# ============================================================
+# DOCUMENT UPLOAD
+# ============================================================
 
-analyze = st.button(
-    "🔎  Analyser le document",
+st.subheader("📄 Document à analyser")
+
+uploaded_file = st.file_uploader(
+    "Importer un document PDF ou DOCX",
+    type=["pdf", "docx"],
+    help="Formats acceptés : PDF et DOCX.",
+)
+
+if uploaded_file:
+
+    file_size = uploaded_file.size / 1024
+
+    col_file1, col_file2 = st.columns(2)
+
+    with col_file1:
+        st.success(f"Document chargé : {uploaded_file.name}")
+
+    with col_file2:
+        st.info(f"Taille : {file_size:.2f} KB")
+
+
+# ============================================================
+# ANALYSIS CRITERIA
+# ============================================================
+
+st.subheader("🎯 Critère d'analyse")
+
+criteria = st.text_input(
+    "Quel type de risque souhaitez-vous identifier ?",
+    placeholder="Exemple : risques de sécurité",
+    help=(
+        "Précisez la catégorie de risques recherchée : "
+        "juridiques, financiers, opérationnels, sécurité, etc."
+    ),
+)
+
+
+# ============================================================
+# ANALYSIS BUTTON
+# ============================================================
+
+st.divider()
+
+analyze_button = st.button(
+    "🔍 Analyser le document",
     type="primary",
-    disabled=(uploaded_file is None or not criteria.strip()),
     use_container_width=True,
 )
 
-if analyze:
-    st.session_state.pop("analysis_result", None)
-    suffix = Path(uploaded_file.name).suffix.lower()
-    try:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as temp_file:
-            temp_file.write(uploaded_file.getbuffer())
-            temp_path = temp_file.name
 
-        with st.status("Analyse du document en cours...", expanded=True) as status:
-            st.write("1/3 — Extraction du contenu et découpage en segments…")
-            chunks = extract_and_chunk(temp_path)
-            if not isinstance(chunks, list) or not chunks:
-                raise ValueError("Le module A n'a retourné aucun chunk exploitable.")
-            if not all(isinstance(chunk, str) for chunk in chunks):
-                raise TypeError("extract_and_chunk doit retourner une list[str].")
+if analyze_button:
 
-            st.write(f"Extraction terminée : {len(chunks)} segment(s) transmis.")
-            st.write("2/3 — Identification des risques avec le moteur IA…")
-            result = extract_risks(chunks, criteria.strip())
+    if uploaded_file is None:
+        st.warning("Veuillez importer un document avant de lancer l'analyse.")
 
-            st.write("3/3 — Structuration et préparation des visualisations…")
-            rows = extract_risk_rows(result)
-            st.session_state["analysis_result"] = {
-                "filename": uploaded_file.name,
-                "criteria": criteria.strip(),
-                "chunks_count": len(chunks),
-                "rows": rows,
-            }
-            status.update(label="Analyse terminée", state="complete", expanded=False)
+    elif not criteria.strip():
+        st.warning("Veuillez saisir un critère d'analyse.")
 
-    except Exception as exc:
-        st.error(f"Échec de l'analyse : {exc}")
-        st.info(
-            "Vérifiez que les modules A et B sont présents, que leurs fonctions "
-            "respectent les contrats d'intégration et que leurs dépendances sont installées."
-        )
-    finally:
+    else:
+
         try:
-            Path(temp_path).unlink(missing_ok=True)
-        except (NameError, OSError):
-            pass
+            with st.spinner(
+                "Analyse en cours... Le traitement peut prendre quelques instants."
+            ):
+
+                risks, chunk_count = analyze_uploaded_document(
+                    uploaded_file,
+                    criteria.strip(),
+                )
+
+                df = convert_risks_to_dataframe(risks)
+
+                # Sauvegarde des résultats dans la session
+                st.session_state["risk_results"] = df
+                st.session_state["risk_chunks"] = chunk_count
+                st.session_state["risk_filename"] = uploaded_file.name
+                st.session_state["risk_criteria"] = criteria.strip()
+
+            st.success("Analyse terminée avec succès.")
+
+        except Exception as error:
+
+            st.error("Une erreur est survenue pendant l'analyse.")
+
+            st.exception(error)
 
 
-# ----------------------------- RESULTS ---------------------------------
-result = st.session_state.get("analysis_result")
+# ============================================================
+# RESULTS
+# ============================================================
 
-if result:
-    rows = result["rows"]
-    df = build_dataframe(rows)
+if "risk_results" in st.session_state:
+
+    df = st.session_state["risk_results"]
 
     st.divider()
-    st.markdown('<div class="section-title">Résultats de l’analyse</div>', unsafe_allow_html=True)
-    st.markdown(
-        f'<p class="muted">Document : <b>{result["filename"]}</b> '
-        f'&nbsp;·&nbsp; Critère : {result["criteria"]} '
-        f'&nbsp;·&nbsp; Segments analysés : {result["chunks_count"]}</p>',
-        unsafe_allow_html=True,
-    )
 
-    high_count = sum(
-        1 for row in rows
-        if score_value(get_value(row, "severity", "risk_level", "level", "score", default="")) == 3
-    )
-    medium_count = sum(
-        1 for row in rows
-        if score_value(get_value(row, "severity", "risk_level", "level", "score", default="")) == 2
-    )
-    low_count = sum(
-        1 for row in rows
-        if score_value(get_value(row, "severity", "risk_level", "level", "score", default="")) == 1
-    )
-
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Risques identifiés", len(rows))
-    m2.metric("Niveau élevé", high_count)
-    m3.metric("Niveau moyen", medium_count)
-    m4.metric("Niveau faible", low_count)
-
-    if not rows:
-        st.warning(
-            "Le moteur n'a retourné aucun risque pour ce critère et ce document. "
-            "Cela ne signifie pas nécessairement que le document ne contient aucun risque."
-        )
-    else:
-        table_col, chart_col = st.columns([1.12, 1], gap="large")
-        with table_col:
-            st.markdown("#### Registre des risques")
-            st.dataframe(
-                df,
-                use_container_width=True,
-                hide_index=True,
-                height=440,
-                column_config={
-                    "Description": st.column_config.TextColumn(width="large"),
-                    "Preuve documentaire": st.column_config.TextColumn(width="large"),
-                    "Critère correspondant": st.column_config.TextColumn(width="medium"),
-                },
-            )
-            st.download_button(
-                "Télécharger les résultats (CSV)",
-                data=df.to_csv(index=False).encode("utf-8-sig"),
-                file_name="riskbot_risk_analysis.csv",
-                mime="text/csv",
-                use_container_width=True,
-            )
-
-        with chart_col:
-            st.markdown("#### Matrice probabilité / impact")
-            fig = build_risk_matrix(rows)
-            if fig is not None:
-                st.plotly_chart(fig, use_container_width=True)
-                st.caption(
-                    "Chaque point correspond à un risque réellement retourné par le moteur. "
-                    "Les zones colorées servent de repères visuels."
-                )
-            else:
-                st.warning(
-                    "La matrice ne peut pas être tracée : les valeurs de probabilité "
-                    "et/ou d'impact retournées par B ne sont pas reconnues. "
-                    "Vérifiez les valeurs prévues dans schemas.py."
-                )
-
-        with st.expander("Consulter les preuves documentaires"):
-            for index, row in enumerate(rows, start=1):
-                description = get_value(row, "description", default=f"Risque {index}")
-                evidence = get_value(row, "evidence", default="Aucune preuve fournie")
-                st.markdown(f"**{index}. {description}**")
-                st.write(evidence)
-                st.divider()
+    st.header("📊 Résultats de l'analyse")
 
     st.caption(
-        "Les résultats sont issus du traitement du document importé. "
-        "Ils doivent être vérifiés par un responsable avant toute décision."
+        f"Document : {st.session_state['risk_filename']} | "
+        f"Critère : {st.session_state['risk_criteria']} | "
+        f"Chunks traités : {st.session_state['risk_chunks']}"
     )
-else:
-    st.info(
-        "Importez un document PDF ou DOCX, saisissez un critère puis cliquez sur "
-        "« Analyser le document ». Les tableaux et graphiques apparaîtront après "
-        "l'exécution réelle des modules A et B."
+
+    # --------------------------------------------------------
+    # METRICS
+    # --------------------------------------------------------
+
+    total_risks = len(df)
+
+    high_count = sum(
+        1 for _, row in df.iterrows()
+        if get_risk_severity(row.to_dict()) == 3
     )
+
+    medium_count = sum(
+        1 for _, row in df.iterrows()
+        if get_risk_severity(row.to_dict()) == 2
+    )
+
+    low_count = sum(
+        1 for _, row in df.iterrows()
+        if get_risk_severity(row.to_dict()) == 1
+    )
+
+    col1, col2, col3, col4 = st.columns(4)
+
+    col1.metric(
+        "Risques identifiés",
+        total_risks,
+    )
+
+    col2.metric(
+        "High",
+        high_count,
+    )
+
+    col3.metric(
+        "Medium",
+        medium_count,
+    )
+
+    col4.metric(
+        "Low",
+        low_count,
+    )
+
+    # --------------------------------------------------------
+    # EMPTY RESULTS
+    # --------------------------------------------------------
+
+    if df.empty:
+
+        st.info(
+            "Aucun risque correspondant au critère "
+            "sélectionné n'a été identifié."
+        )
+
+    else:
+
+        # ----------------------------------------------------
+        # RISK MATRIX
+        # ----------------------------------------------------
+
+        st.divider()
+
+        st.subheader("📈 Visualisation des risques")
+
+        display_risk_matrix(df)
+
+        # ----------------------------------------------------
+        # RISK TABLE
+        # ----------------------------------------------------
+
+        st.divider()
+
+        st.subheader("📋 Liste des risques identifiés")
+
+        display_columns = [
+            "description",
+            "likelihood",
+            "impact",
+            "severity",
+        ]
+
+        display_df = df[display_columns].copy()
+
+        display_df.columns = [
+            "Description",
+            "Probabilité",
+            "Impact",
+            "Niveau global",
+        ]
+
+        st.dataframe(
+            display_df,
+            use_container_width=True,
+            hide_index=True,
+        )
+
+        # ----------------------------------------------------
+        # RISK DETAILS
+        # ----------------------------------------------------
+
+        st.divider()
+
+        st.subheader("🔎 Détails des risques")
+
+        for index, row in df.iterrows():
+
+            severity = row["severity"]
+
+            with st.expander(
+                f"Risque {index + 1} — {severity}"
+            ):
+
+                st.markdown("**Description**")
+                st.write(row["description"])
+
+                col_a, col_b, col_c = st.columns(3)
+
+                col_a.write("**Probabilité**")
+                col_a.write(row["likelihood"])
+
+                col_b.write("**Impact**")
+                col_b.write(row["impact"])
+
+                col_c.write("**Niveau global**")
+                col_c.write(severity)
+
+                st.markdown("**Preuve extraite du document**")
+
+                st.info(row["evidence"])
+
+                st.markdown("**Critère correspondant**")
+                st.write(row["criteria_matched"])
+
+                if "[À VÉRIFIER]" in row["description"]:
+                    st.warning(
+                        "La preuve exacte n'a pas été retrouvée "
+                        "dans le texte extrait. Ce risque doit être vérifié."
+                    )
+
+        # ----------------------------------------------------
+        # EXPORT
+        # ----------------------------------------------------
+
+        st.divider()
+
+        st.subheader("📥 Exporter les résultats")
+
+        csv_data = df.to_csv(
+            index=False,
+            encoding="utf-8-sig",
+        )
+
+        st.download_button(
+            label="Télécharger les résultats (CSV)",
+            data=csv_data,
+            file_name="riskbot_results.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+
+        # ----------------------------------------------------
+        # SUMMARY
+        # ----------------------------------------------------
+
+        st.divider()
+
+        st.subheader("📝 Synthèse")
+
+        st.write(
+            f"""
+            L'analyse du document **{st.session_state['risk_filename']}**
+            a permis d'identifier **{total_risks} risque(s)** correspondant
+            au critère **{st.session_state['risk_criteria']}**.
+
+            - Risques High : {high_count}
+            - Risques Medium : {medium_count}
+            - Risques Low : {low_count}
+            """
+        )
+
+
+# ============================================================
+# FOOTER
+# ============================================================
+
+st.divider()
+
+st.caption(
+    "RiskBot | Intelligent Risk Management Assistant"
+)
